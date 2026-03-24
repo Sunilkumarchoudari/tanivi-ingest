@@ -59,7 +59,7 @@ WEATHER_DEVICE_ID = 'dMmzSjvL8hUKEIQEb5SR'
 IST_OFFSET = datetime.timedelta(hours=5, minutes=30)
 
 # 7. Realtime Settings
-SYNC_INTERVAL_SECONDS = 300  # 5 minutes
+SYNC_INTERVAL_SECONDS = 3600  # 1 hour
 BATCH_SIZE = 5000  # Records per table per cycle
 
 # State file to track progress (stores last sync per table)
@@ -102,7 +102,6 @@ def create_bigquery_tables():
         bigquery.SchemaField("PAC", "FLOAT", mode="NULLABLE"),
         bigquery.SchemaField("PDC", "FLOAT", mode="NULLABLE"),
         bigquery.SchemaField("POUT", "FLOAT", mode="NULLABLE"),
-        bigquery.SchemaField("E_DAY", "FLOAT", mode="NULLABLE"),
         bigquery.SchemaField("PS", "FLOAT", mode="NULLABLE"),
         bigquery.SchemaField("PQ", "FLOAT", mode="NULLABLE"),
         bigquery.SchemaField("pf", "FLOAT", mode="NULLABLE"),
@@ -169,10 +168,10 @@ def get_last_sync(table_name: str) -> str:
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE, "r") as f:
             state = json.load(f)
-            ts = state.get(table_name, "2020-01-01 00:00:00")
+            ts = state.get(table_name, "2025-01-16 00:00:00")
             # Strip microseconds - basic SQL Server driver can't handle them
             return str(ts).split(".")[0]
-    return "2020-01-01 00:00:00"
+    return "2025-01-16 00:00:00"
 
 
 def save_last_sync(table_name: str, ts: object) -> None:
@@ -240,7 +239,7 @@ def fetch_inverter_data(cursor) -> list:
             query = f"""
                 SELECT TOP {BATCH_SIZE}
                     [TimeCol], [DEVICE], [ACT_PWR], [DC_PWR], [TOT_PWR_YLD],
-                    [DAILY_ENG], [APT_PWR], [RCT_PWR], [PWR_FACT], [DC_CRNT],
+                    [APT_PWR], [RCT_PWR], [PWR_FACT], [DC_CRNT],
                     [B_PHASE_CRNT], [R_PHASE_CRNT], [Y_PHASE_CRNT],
                     [BR_LINE_VOLT], [RY_LINE_VOLT], [YB_LINE_VOLT]
                 FROM [{table_name}]
@@ -256,11 +255,6 @@ def fetch_inverter_data(cursor) -> list:
 
             print(f"  [{table_name}] Found {len(rows)} new records.")
 
-            # Map SQL Server columns -> BigQuery fields
-            # 0=TimeCol, 1=DEVICE, 2=ACT_PWR, 3=DC_PWR, 4=TOT_PWR_YLD,
-            # 5=DAILY_ENG, 6=APT_PWR, 7=RCT_PWR, 8=PWR_FACT, 9=DC_CRNT,
-            # 10=B_PHASE_CRNT, 11=R_PHASE_CRNT, 12=Y_PHASE_CRNT,
-            # 13=BR_LINE_VOLT, 14=RY_LINE_VOLT, 15=YB_LINE_VOLT
             for row in rows:
                 record = {
                     "Timestamp": ist_to_utc(row[0]),
@@ -268,23 +262,22 @@ def fetch_inverter_data(cursor) -> list:
                     "PlantId": PLANT_ID,
                     "DeviceId": device_id,
                     "DTWIN": 0,
-                    "PAC": float(row[2]) if row[2] else 0.0,           # ACT_PWR (kW)
-                    "PDC": float(row[3]) / 1000.0 if row[3] else 0.0,  # DC_PWR W -> kW
-                    "POUT": float(row[4]) * 0.001 if row[4] else 0.0,  # TOT_PWR_YLD -> MWh
-                    "E_DAY": float(row[5]) * 0.001 if row[5] else 0.0, # DAILY_ENG -> MWh
-                    "PS": float(row[6]) if row[6] else 0.0,            # APT_PWR (kVA)
-                    "PQ": float(row[7]) if row[7] else 0.0,            # RCT_PWR (kVAr)
-                    "pf": float(row[8]) if row[8] else 0.0,            # PWR_FACT
-                    "IDC": float(row[9]) if row[9] else 0.0,           # DC_CRNT (A)
+                    "PAC": float(row[2]) if row[2] else 0.0,           # ACT_PWR
+                    "PDC": float(row[3]) if row[3] else 0.0,           # DC_PWR (Keep raw value)
+                    "POUT": float(row[4]) if row[4] else 0.0,          # TOT_PWR_YLD (Keep raw value)
+                    "PS": float(row[5]) if row[5] else 0.0,            # APT_PWR (kVA)
+                    "PQ": float(row[6]) if row[6] else 0.0,            # RCT_PWR (kVAr)
+                    "pf": float(row[7]) if row[7] else 0.0,            # PWR_FACT
+                    "IDC": float(row[8]) if row[8] else 0.0,           # DC_CRNT (A)
                     "IAC": [
-                        float(row[10]) if row[10] else 0.0,  # B_PHASE_CRNT
-                        float(row[11]) if row[11] else 0.0,  # R_PHASE_CRNT
-                        float(row[12]) if row[12] else 0.0,  # Y_PHASE_CRNT
+                        float(row[9]) if row[9] else 0.0,  # B_PHASE_CRNT
+                        float(row[10]) if row[10] else 0.0,  # R_PHASE_CRNT
+                        float(row[11]) if row[11] else 0.0,  # Y_PHASE_CRNT
                     ],
                     "VAC": [
-                        float(row[13]) if row[13] else 0.0,  # BR_LINE_VOLT
-                        float(row[14]) if row[14] else 0.0,  # RY_LINE_VOLT
-                        float(row[15]) if row[15] else 0.0,  # YB_LINE_VOLT
+                        float(row[12]) if row[12] else 0.0,  # BR_LINE_VOLT
+                        float(row[13]) if row[13] else 0.0,  # RY_LINE_VOLT
+                        float(row[14]) if row[14] else 0.0,  # YB_LINE_VOLT
                     ],
                 }
                 all_rows.append(record)
@@ -419,7 +412,7 @@ def verify_data():
     # --- Verify device_data ---
     try:
         query = f"""
-            SELECT Timestamp, IngestedTime, DeviceId, DTWIN, PAC, PDC, E_DAY
+            SELECT Timestamp, IngestedTime, DeviceId, DTWIN, PAC, PDC, POUT
             FROM `{FULL_DEVICE_TABLE}`
             WHERE PlantId = '{PLANT_ID}'
             ORDER BY Timestamp DESC
