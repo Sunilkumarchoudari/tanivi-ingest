@@ -1,0 +1,428 @@
+import json
+import datetime
+import os
+import time
+import pyodbc
+from google.cloud import bigquery
+from google.oauth2 import service_account
+
+SQL_CONFIG = {
+    'server': 'DESKTOP-KS8KH7J',
+    'database': 'ipower',
+    'user': 'tanivi_db',
+    'password': 'default123',
+}
+
+BQ_KEY_FILE = 'solex-onm-c8ace501a88a.json'
+PROJECT_ID = 'solex-onm'
+DATASET_ID = 'solin_db'
+
+DEVICE_TABLE_ID = 'device_data'
+WEATHER_TABLE_ID = 'weather_data'
+
+PLANT_ID = 'OA1WQwgsaNtiNIZZMo6J'
+
+DEVICE_MAP = {
+    'INVERTER1': '7Op6uwRGfS9r902Ejko3',
+    'INVERTER2': '9Cx5ygW5e372lRhPW8Nm',
+    'INVERTER3': 'x1oB84LlOjVqRXfU9ZiG',
+}
+
+WEATHER_TABLE = 'WMS'
+WEATHER_DEVICE_ID = 'dMmzSjvL8hUKEIQEb5SR'
+
+# Data is already in UTC, no offset needed.
+# IST_OFFSET = datetime.timedelta(hours=5, minutes=30)
+
+FETCH_INTERVAL_SECONDS = 3600   # Wait 1 hour between historic batches
+BATCH_SIZE = 50000
+HISTORIC_START = "2025-01-01 00:00:00"  # Oldest date to pull
+STATE_FILE = "sync_state.json"
+
+# Global schema cache
+TABLE_SCHEMAS = {}
+
+
+# ─────────────────────────────────────────────
+# Helpers
+# ─────────────────────────────────────────────
+
+def get_ingested_time():
+    return datetime.datetime.now(datetime.UTC).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+def format_utc(dt):
+    if not dt: return None
+    return dt.strftime('%Y-%m-%dT%H:%M:%SZ')
+
+def three_months_ago_str():
+    return (datetime.datetime.now() - datetime.timedelta(days=90)).strftime('%Y-%m-%d %H:%M:%S')
+
+def get_table_schema(bq_client, table_id):
+    try:
+        table = bq_client.get_table(f"{PROJECT_ID}.{DATASET_ID}.{table_id}")
+        return {f.name: f.mode for f in table.schema}
+    except Exception as e:
+        print(f"  Warning: Could not fetch schema for {table_id}: {e}")
+        return None
+
+def map_record(record, schema):
+    if not schema: return record
+    mapped = {}
+    for field, mode in schema.items():
+        if field in record:
+            val = record[field]
+            if mode == "REPEATED" and not isinstance(val, list):
+                mapped[field] = [val] if val is not None else []
+            elif mode != "REPEATED" and isinstance(val, list):
+                mapped[field] = val[0] if val else None
+            else:
+                mapped[field] = val
+    return mapped
+
+
+# ─────────────────────────────────────────────
+# State (Dual-Marker: recent + historic)
+# ─────────────────────────────────────────────
+
+def parse_dt(ts_str: str) -> datetime.datetime:
+    """Parse a marker string to a datetime object for safe pyodbc parameter binding.
+    pyodbc sends datetime objects as native SQL datetime — no CAST() parsing needed."""
+    ts_str = str(ts_str).strip()
+    for fmt in ('%Y-%m-%d %H:%M:%S.%f', '%Y-%m-%d %H:%M:%S', '%Y-%m-%d'):
+        try:
+            return datetime.datetime.strptime(ts_str, fmt)
+        except ValueError:
+            continue
+    raise ValueError(f"Cannot parse timestamp: {ts_str}")
+
+def get_markers(table_name: str) -> dict:
+    """Returns {'recent': datetime, 'historic': datetime} for a given table."""
+    state = {}
+    if os.path.exists(STATE_FILE):
+        with open(STATE_FILE, "r") as f:
+            state = json.load(f)
+    entry = state.get(table_name, {})
+    # Handle legacy flat string format
+    if isinstance(entry, str):
+        entry = {"recent": entry, "historic": HISTORIC_START}
+    return {
+        "recent":   parse_dt(entry.get("recent",   three_months_ago_str())),
+        "historic": parse_dt(entry.get("historic",  HISTORIC_START)),
+    }
+
+
+def save_marker(table_name: str, marker_type: str, ts) -> None:
+    state = {}
+    if os.path.exists(STATE_FILE):
+        with open(STATE_FILE, "r") as f:
+            state = json.load(f)
+    entry = state.get(table_name, {})
+    if isinstance(entry, str):
+        entry = {"recent": entry, "historic": HISTORIC_START}
+
+    # Format to SQL Server compatible string (max 3ms digits — not 6).
+    # pyodbc returns datetime objects; str() gives microseconds (6 digits)
+    # which CAST(? AS DATETIME) on SQL Server REJECTS. Use strftime instead.
+    if isinstance(ts, datetime.datetime):
+        ts_str = ts.strftime('%Y-%m-%d %H:%M:%S.') + f"{ts.microsecond // 1000:03d}"
+    else:
+        # Already a string (e.g. from state file): strip microseconds just in case
+        ts_str = str(ts).split(".")[0]
+
+    entry[marker_type] = ts_str
+    state[table_name] = entry
+    with open(STATE_FILE, "w") as f:
+        json.dump(state, f, indent=4)
+
+
+
+# ─────────────────────────────────────────────
+# BigQuery
+# ─────────────────────────────────────────────
+
+def create_bigquery_tables():
+    print("Setting up BigQuery tables...")
+    credentials = service_account.Credentials.from_service_account_file(BQ_KEY_FILE)
+    bq_client = bigquery.Client(credentials=credentials, project=PROJECT_ID)
+    dataset_ref = bq_client.dataset(DATASET_ID)
+    try:
+        bq_client.create_dataset(dataset_ref)
+        print(f"  Dataset {DATASET_ID} created.")
+    except Exception as e:
+        if "Already Exists" not in str(e):
+            print(f"  Error creating dataset: {e}")
+            return False
+
+    device_schema = [
+        bigquery.SchemaField("Timestamp",    "TIMESTAMP", mode="REQUIRED"),
+        bigquery.SchemaField("IngestedTime", "TIMESTAMP", mode="NULLABLE"),
+        bigquery.SchemaField("PlantId",      "STRING",    mode="REQUIRED"),
+        bigquery.SchemaField("DeviceId",     "STRING",    mode="REQUIRED"),
+        bigquery.SchemaField("DTWIN",        "INTEGER",   mode="NULLABLE"),
+        bigquery.SchemaField("PAC",          "FLOAT",     mode="NULLABLE"),
+        bigquery.SchemaField("PDC",          "FLOAT",     mode="NULLABLE"),
+        bigquery.SchemaField("POUT",         "FLOAT",     mode="NULLABLE"),
+        bigquery.SchemaField("PS",           "FLOAT",     mode="NULLABLE"),
+        bigquery.SchemaField("PQ",           "FLOAT",     mode="NULLABLE"),
+        bigquery.SchemaField("pf",           "FLOAT",     mode="NULLABLE"),
+        bigquery.SchemaField("IDC",          "FLOAT",     mode="NULLABLE"),
+        bigquery.SchemaField("IAC",          "FLOAT",     mode="REPEATED"),
+        bigquery.SchemaField("VAC",          "FLOAT",     mode="REPEATED"),
+    ]
+    weather_schema = [
+        bigquery.SchemaField("Timestamp",    "TIMESTAMP", mode="REQUIRED"),
+        bigquery.SchemaField("IngestedTime", "TIMESTAMP", mode="NULLABLE"),
+        bigquery.SchemaField("PlantId",      "STRING",    mode="REQUIRED"),
+        bigquery.SchemaField("DeviceId",     "STRING",    mode="REQUIRED"),
+        bigquery.SchemaField("DTWIN",        "INTEGER",   mode="NULLABLE"),
+        bigquery.SchemaField("GHI",          "FLOAT",     mode="NULLABLE"),
+        bigquery.SchemaField("TAMB",         "FLOAT",     mode="NULLABLE"),
+        bigquery.SchemaField("WSPD",         "FLOAT",     mode="NULLABLE"),
+    ]
+
+    for table_id, schema in [(DEVICE_TABLE_ID, device_schema), (WEATHER_TABLE_ID, weather_schema)]:
+        table_ref = dataset_ref.table(table_id)
+        try:
+            bq_client.create_table(bigquery.Table(table_ref, schema=schema))
+            print(f"  Table {table_id} created.")
+        except Exception as e:
+            if "Already Exists" not in str(e):
+                print(f"  Error creating {table_id}: {e}")
+                return False
+    return True
+
+def insert_to_bigquery(bq_client, table_id: str, records: list):
+    if not records: return True
+    table_ref = bq_client.dataset(DATASET_ID).table(table_id)
+    job_config = bigquery.LoadJobConfig(
+        write_disposition="WRITE_APPEND",
+        source_format=bigquery.SourceFormat.NEWLINE_DELIMITED_JSON,
+    )
+    try:
+        print(f"  Uploading {len(records)} records to {table_id}...")
+        load_job = bq_client.load_table_from_json(records, table_ref, job_config=job_config)
+        load_job.result()
+        print(f"  Successfully loaded {len(records)} records.")
+        return True
+    except Exception as e:
+        print(f"  BigQuery Load Error: {e}")
+        return False
+
+def verify_data(bq_client):
+    print("\n" + "=" * 40)
+    for table_id in [DEVICE_TABLE_ID, WEATHER_TABLE_ID]:
+        try:
+            q = f"SELECT COUNT(*) as total FROM `{PROJECT_ID}.{DATASET_ID}.{table_id}` WHERE PlantId = '{PLANT_ID}'"
+            count = list(bq_client.query(q).result())[0].total
+            print(f"  [{table_id}] Total records in BQ: {count}")
+        except Exception as e:
+            print(f"  [{table_id}] Verify failed: {e}")
+    print("=" * 40)
+
+
+# ─────────────────────────────────────────────
+# SQL Fetch Functions
+# ─────────────────────────────────────────────
+
+INVERTER_SQL = """
+    SELECT TOP {top} * FROM (
+        SELECT [TimeCol],[DEVICE],[ACT_PWR],[TOT_PWR_YLD],[APT_PWR],[RCT_PWR],
+               [PWR_FACT],[DC_CRNT],[B_PHASE_CRNT],[R_PHASE_CRNT],[Y_PHASE_CRNT],
+               [BR_LINE_VOLT],[RY_LINE_VOLT],[YB_LINE_VOLT],
+               ROW_NUMBER() OVER (PARTITION BY (DATEDIFF(minute,0,[TimeCol])/5) ORDER BY [TimeCol] ASC) as rn
+        FROM [ipower].[dbo].[{table}]
+        WHERE CAST([TimeCol] AS DATETIME) > CAST(? AS DATETIME) {extra_where}
+    ) t WHERE rn = 1 ORDER BY [TimeCol] ASC
+"""
+
+WEATHER_SQL = """
+    SELECT TOP {top} * FROM (
+        SELECT [TimeCol],[WMS_GHI],[WMS_AIR_TEM],[WMS_WIND_SPEED],
+               ROW_NUMBER() OVER (PARTITION BY (DATEDIFF(minute,0,[TimeCol])/5) ORDER BY [TimeCol] ASC) as rn
+        FROM [ipower].[dbo].[WMS]
+        WHERE CAST([TimeCol] AS DATETIME) > CAST(? AS DATETIME) {extra_where}
+    ) t WHERE rn = 1 ORDER BY [TimeCol] ASC
+"""
+
+def build_inverter_record(row, device_id, ingested_time):
+    act_pwr = float(row[2] or 0)
+    dc_crnt = float(row[7] or 0)
+    if act_pwr < 0 or act_pwr > 1000 or dc_crnt < 0 or dc_crnt > 2000:
+        return None
+    return map_record({
+        "Timestamp":   format_utc(row[0]),
+        "IngestedTime": ingested_time,
+        "PlantId":     PLANT_ID,
+        "DeviceId":    device_id,
+        "DTWIN":       0,
+        "PAC":  act_pwr * 1000.0,
+        "PDC":  dc_crnt * 1000.0,
+        "POUT": float(row[3] or 0),
+        "PS":   float(row[4] or 0),
+        "PQ":   float(row[5] or 0),
+        "pf":   float(row[6] or 0),
+        "IAC":  [float(row[8] or 0), float(row[9] or 0), float(row[10] or 0)],
+        "VAC":  [float(row[11] or 0), float(row[12] or 0), float(row[13] or 0)],
+    }, TABLE_SCHEMAS.get(DEVICE_TABLE_ID))
+
+def build_weather_record(row, ingested_time):
+    return map_record({
+        "Timestamp":    format_utc(row[0]),
+        "IngestedTime": ingested_time,
+        "PlantId":      PLANT_ID,
+        "DeviceId":     WEATHER_DEVICE_ID,
+        "DTWIN":        0,
+        "GHI":  float(row[1] or 0),
+        "TAMB": float(row[2] or 0),
+        "WSPD": float(row[3] or 0),
+    }, TABLE_SCHEMAS.get(WEATHER_TABLE_ID))
+
+
+def fetch_and_upload(cursor, bq_client, marker_type: str) -> bool:
+    """
+    Fetch one batch for the given marker_type ('recent' or 'historic').
+    Returns True if any data was found and uploaded.
+    """
+    ingested_time = get_ingested_time()
+    # Use datetime object for comparison — no string/datetime mixing
+    cutoff = datetime.datetime.now() - datetime.timedelta(days=90)
+    any_uploaded = False
+
+    # --- Inverters ---
+    for table_name, device_id in DEVICE_MAP.items():
+        markers = get_markers(table_name)
+        start_ts = markers[marker_type]   # datetime object
+
+        if marker_type == "recent":
+            sql = INVERTER_SQL.format(top=BATCH_SIZE, table=table_name, extra_where="")
+            cursor.execute(sql, (start_ts,))
+        else:
+            if start_ts >= cutoff:
+                continue   # historic already caught up to recent window
+            # Both start_ts and cutoff are datetime objects — pyodbc sends natively
+            sql = INVERTER_SQL.format(top=BATCH_SIZE, table=table_name,
+                                      extra_where="AND CAST([TimeCol] AS DATETIME) < ?")
+            cursor.execute(sql, (start_ts, cutoff))
+
+        rows = cursor.fetchall()
+        if not rows:
+            continue
+
+        print(f"  [{table_name}] {marker_type.upper()} SYNC: {len(rows)} records (from {start_ts})")
+        records = [r for r in (build_inverter_record(row, device_id, ingested_time) for row in rows) if r]
+        if insert_to_bigquery(bq_client, DEVICE_TABLE_ID, records):
+            save_marker(table_name, marker_type, rows[-1][0])
+            if len(rows) > 1:
+                any_uploaded = True
+
+    # --- Weather ---
+    markers_w = get_markers(WEATHER_TABLE)
+    start_ts_w = markers_w[marker_type]   # datetime object
+    run_weather = True
+
+    if marker_type == "recent":
+        sql_w = WEATHER_SQL.format(top=BATCH_SIZE, extra_where="")
+        cursor.execute(sql_w, (start_ts_w,))
+    else:
+        if start_ts_w < cutoff:
+            sql_w = WEATHER_SQL.format(top=BATCH_SIZE,
+                                       extra_where="AND CAST([TimeCol] AS DATETIME) < ?")
+            cursor.execute(sql_w, (start_ts_w, cutoff))
+        else:
+            run_weather = False
+
+    if run_weather:
+        rows_w = cursor.fetchall()
+        if rows_w:
+            print(f"  [{WEATHER_TABLE}] {marker_type.upper()} SYNC: {len(rows_w)} records (from {start_ts_w})")
+            records_w = [build_weather_record(r, ingested_time) for r in rows_w]
+            if insert_to_bigquery(bq_client, WEATHER_TABLE_ID, records_w):
+                save_marker(WEATHER_TABLE, marker_type, rows_w[-1][0])
+                if len(rows_w) > 1:
+                    any_uploaded = True
+
+    return any_uploaded
+
+
+def get_odbc_connection():
+    cs = (
+        "Driver={SQL Server};"
+        f"Server={SQL_CONFIG['server']};"
+        f"Database={SQL_CONFIG['database']};"
+        f"UID={SQL_CONFIG['user']};"
+        f"PWD={SQL_CONFIG['password']};"
+    )
+    try:
+        return pyodbc.connect(cs)
+    except Exception as e:
+        print(f"  SQL Connection Error: {e}")
+        return None
+
+
+# ─────────────────────────────────────────────
+# Main Loop
+# ─────────────────────────────────────────────
+
+if __name__ == "__main__":
+    print("=" * 60)
+    print("Tanivi Solar - Priority Hybrid Ingestor (Recent First)")
+    print("=" * 60)
+    print(f"  Phase 1: Last 3 Months  -> FAST (no wait, 5-min sampling)")
+    print(f"  Phase 2: 2025 History   -> 1 batch/hour (5-min sampling)")
+    print("=" * 60)
+
+    if not os.path.exists(BQ_KEY_FILE):
+        print(f"ERROR: {BQ_KEY_FILE} not found.")
+        exit(1)
+
+    credentials = service_account.Credentials.from_service_account_file(BQ_KEY_FILE)
+    bq_client = bigquery.Client(credentials=credentials, project=PROJECT_ID)
+
+    if not create_bigquery_tables():
+        exit(1)
+
+    TABLE_SCHEMAS[DEVICE_TABLE_ID]  = get_table_schema(bq_client, DEVICE_TABLE_ID)
+    TABLE_SCHEMAS[WEATHER_TABLE_ID] = get_table_schema(bq_client, WEATHER_TABLE_ID)
+
+    print("\nStarting sync loop. Press Ctrl+C to stop.\n")
+
+    while True:
+        try:
+            start_time = datetime.datetime.now()
+            print(f"\n--- Cycle Start: {start_time.strftime('%Y-%m-%d %H:%M:%S')} ---")
+
+            conn = get_odbc_connection()
+            if conn:
+                cursor = conn.cursor()
+
+                # ── PHASE 1: Recent (Last 3 Months) ──────────────────────
+                recent_active = fetch_and_upload(cursor, bq_client, "recent")
+
+                if recent_active:
+                    conn.close()
+                    print("  [Phase 1] Recent catch-up in progress. Looping immediately...")
+                    continue   # no sleep — keep going until Phase 1 is done
+
+                # ── PHASE 2: Historic (2025) ──────────────────────────────
+                historic_active = fetch_and_upload(cursor, bq_client, "historic")
+                conn.close()
+
+                if historic_active:
+                    print("  [Phase 2] Historic batch complete.")
+                else:
+                    print("  [Done] All data is up to date.")
+
+                verify_data(bq_client)
+
+            elapsed = (datetime.datetime.now() - start_time).total_seconds()
+            wait = max(1, FETCH_INTERVAL_SECONDS - elapsed)
+            print(f"  Waiting {wait/60:.1f} min before next cycle...")
+            time.sleep(wait)
+
+        except KeyboardInterrupt:
+            print("\nStopped by user.")
+            break
+        except Exception as e:
+            print(f"\n  [ERROR] Unhandled exception: {e}")
+            print("  Recovering — sleeping 60s before retry...")
+            time.sleep(60)
